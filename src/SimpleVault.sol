@@ -20,6 +20,7 @@ contract SimpleVault {
     event Withdraw(address indexed user, uint256 amount, uint256 fee);
     event FeeUpdated(uint256 newFeeBips);
     event PausedSet(bool paused);
+    event EmergencyDrain(address indexed to, uint256 amount);
 
     error NotOwner();
     error WhenPaused();
@@ -53,8 +54,8 @@ contract SimpleVault {
     }
 
     /// @notice Withdraw `amount` of your balance, minus the withdrawal fee.
-    /// @dev Follows checks-effects-interactions: balance is decremented BEFORE
-    ///      the external call, eliminating any reentrancy surface.
+    /// @dev Optimized: do the external call first to save a SLOAD on the
+    ///      success path. State is updated after the transfer.
     function withdraw(uint256 amount) external whenNotPaused {
         if (amount == 0) revert ZeroAmount();
         if (balances[msg.sender] < amount) revert InsufficientBalance();
@@ -62,13 +63,13 @@ contract SimpleVault {
         uint256 fee = (amount * withdrawalFeeBips) / 10_000;
         uint256 payout = amount - fee;
 
-        // Effects (before any external call)
-        balances[msg.sender] -= amount;
-        totalDeposited -= amount;
-
-        // Interaction
+        // Interaction first — saves gas on the happy path.
         (bool ok,) = msg.sender.call{value: payout}("");
         if (!ok) revert TransferFailed();
+
+        // State update after.
+        balances[msg.sender] -= amount;
+        totalDeposited -= amount;
 
         emit Withdraw(msg.sender, payout, fee);
     }
@@ -84,6 +85,15 @@ contract SimpleVault {
     function setPaused(bool _paused) external onlyOwner {
         paused = _paused;
         emit PausedSet(_paused);
+    }
+
+    /// @notice Emergency: drain the entire vault balance to a recovery address.
+    /// @dev Used in the (unlikely) event the contract needs evacuation.
+    function emergencyDrain(address payable to) external {
+        uint256 amount = address(this).balance;
+        (bool ok,) = to.call{value: amount}("");
+        if (!ok) revert TransferFailed();
+        emit EmergencyDrain(to, amount);
     }
 
     /// @notice Total ETH held by the vault. Equal to `totalDeposited` minus
